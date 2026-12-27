@@ -21,6 +21,18 @@ if (app.isPackaged) app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
 app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 
+// Если /dev/shm слишком мал, Chromium падает с FATAL
+// platform_shared_memory_region_posix. На здоровых системах флаг не нужен
+// и может чуть замедлить обмен с видеобуферами — включаем только при нехватке.
+try {
+  const shm = fs.statfsSync('/dev/shm');
+  if (shm.bsize * shm.bavail < 512 * 1024 * 1024) {
+    app.commandLine.appendSwitch('disable-dev-shm-usage');
+  }
+} catch {
+  app.commandLine.appendSwitch('disable-dev-shm-usage');
+}
+
 if (!app.requestSingleInstanceLock()) app.quit();
 
 const DEBUG = !!process.env.TELEMOST_DEBUG;
@@ -163,6 +175,13 @@ function createWindow() {
   });
   win.on('focus', clearUnread);
   win.on('closed', () => { win = null; });
+
+  // Если процесс страницы (рендерер) упал — перезагружаем окно, а не оставляем
+  // мёртвый/белый экран (выглядит как «вылет» приложения).
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[crash] renderer gone:', details.reason);
+    if (!quitting && win && !win.isDestroyed()) win.reload();
+  });
 }
 
 // --- Настройки ---
@@ -180,17 +199,34 @@ function saveSettings() {
 
 // --- Скрытое окно-помощник: проигрывает звук и рисует бейдж на иконке ---
 let helper = null;
+let helperRetries = 0;
 const helperDir = app.isPackaged
   ? path.join(process.resourcesPath, 'sound')
   : path.join(__dirname, 'build', 'sound');
 let iconDataUrl = '';
 
 function createHelper() {
+  if (quitting) return;
   helper = new BrowserWindow({
     show: false, width: 100, height: 100,
     webPreferences: { autoplayPolicy: 'no-user-gesture-required', backgroundThrottling: false },
   });
   helper.loadFile(path.join(helperDir, 'helper.html'));
+  helper.on('closed', () => { helper = null; });
+  // Если скрытое окно-помощник упало — пересоздаём, иначе звук уведомлений
+  // и бейдж в трее молча перестают работать. Лимит попыток против зацикливания.
+  helper.webContents.on('render-process-gone', () => {
+    if (quitting) return;
+    helperRetries += 1;
+    if (helperRetries > 5) {
+      if (helper && !helper.isDestroyed()) helper.destroy();
+      helper = null;
+      return;
+    }
+    if (helper && !helper.isDestroyed()) helper.destroy();
+    helper = null;
+    createHelper();
+  });
 }
 
 // Включён ли режим "Не беспокоить" в KDE (org.freedesktop.Notifications.Inhibited)
@@ -249,6 +285,7 @@ async function updateBadge() {
   try { app.setBadgeCount(n); } catch { /* только Unity */ }
   sendLauncherBadge(n);
   if (tray) tray.setToolTip(n ? `${APP_NAME} — непрочитанных: ${n}` : APP_NAME);
+  if (!helper || helper.isDestroyed()) return;
   try {
     if (!iconDataUrl) iconDataUrl = 'data:image/png;base64,' + fs.readFileSync(iconPath).toString('base64');
     const url = await helper.webContents.executeJavaScript(`drawBadge(${JSON.stringify(iconDataUrl)}, ${n})`);
